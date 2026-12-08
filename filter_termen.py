@@ -72,6 +72,23 @@ def basis(s: str) -> str:
     return norm(re.sub(r"\([^)]*\)", " ", s))
 
 
+TITELS = {"dr", "prof", "drs", "ir", "mr", "ing", "ds", "jhr", "mevr", "mej", "hr", "mw"}
+
+
+def partner_tokens(s: str) -> frozenset[str]:
+    """Partnernaam: zonder haakjesdelen, jaartallen en titels."""
+    s = re.sub(r"\([^)]*\)", " ", s)
+    s = re.sub(r"\b\d{4}\b", " ", s)
+    return frozenset(t for t in norm(s).split() if t not in TITELS)
+
+
+def bron_tokens(s: str) -> frozenset[str]:
+    """Bronnaam: haakjesinhoud (roepnaam) blijft, jaartallen en titels weg."""
+    s = re.sub(r"[()]", " ", s)
+    s = re.sub(r"\b\d{4}\b", " ", s)
+    return frozenset(t for t in norm(s).split() if t not in TITELS)
+
+
 def lees_partner(pad: Path) -> list[str]:
     tekst = pad.read_bytes().decode("utf-8-sig")
     waarden = []
@@ -145,6 +162,8 @@ def main() -> int:
     for p in partner:
         p_basis.setdefault(basis(p), []).append(p)
     p_enkel = {norm(p) for p in partner if len(norm(p).split()) == 1}
+    p_tokens = [(p, partner_tokens(p)) for p in partner]
+    p_tokens = [(p, t) for p, t in p_tokens if len(t) >= 2]
 
     nieuw: list[tuple[str, str]] = []   # (publicatienaam, subject)
     besluiten: list[tuple[str, str, str, str]] = []  # (subject, naam, besluit, toelichting)
@@ -170,6 +189,15 @@ def main() -> int:
                 k = omgekeerd_sleutel(l)
                 if k in p_rev:
                     besluit, toel = "partner_omgekeerd", f"{l} ~ {p_rev[k]}"
+                    break
+        if besluit is None and args.variant == "personen":
+            for l in labels:
+                bt = bron_tokens(l)
+                for p, pt in p_tokens:
+                    if pt <= bt:
+                        besluit, toel = "partner_subset", f"{l} ⊇ {p}"
+                        break
+                if besluit:
                     break
         if besluit is None and args.variant == "termen":
             for l in labels:
