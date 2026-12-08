@@ -1,0 +1,52 @@
+name: publiceer-nieuwe-termen
+
+on:
+  workflow_dispatch:   # handmatig starten; een schedule voegen we later toe
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publicatie
+  cancel-in-progress: false
+
+jobs:
+  publiceer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Bronnen ophalen uit SPARQL
+        env:
+          SPARQL_PERSONEN: ${{ vars.SPARQL_PERSONEN }}
+          SPARQL_TERMEN: ${{ vars.SPARQL_TERMEN }}
+        run: |
+          curl -fsSL -H "Accept: application/sparql-results+json" "$SPARQL_PERSONEN" -o bron_personen.json
+          curl -fsSL -H "Accept: application/sparql-results+json" "$SPARQL_TERMEN" -o bron_termen.json
+
+      - name: Nieuwe termen bepalen
+        run: |
+          python3 filter_termen.py personen \
+            --bron bron_personen.json \
+            --partner partnerlijsten/PersonenAanwezig.csv \
+            --uit docs/personen.csv \
+            --uitsluiten uitsluiten_personen.txt \
+            --rapport rapport/personen_beslissingen.csv
+          python3 filter_termen.py termen \
+            --bron bron_termen.json \
+            --partner partnerlijsten/TrefwoordenAanwezig.csv \
+            --uit docs/termen.csv \
+            --uitsluiten uitsluiten_termen.txt \
+            --rapport rapport/termen_beslissingen.csv
+
+      - name: Committen
+        run: |
+          git config user.name "termen-bot"
+          git config user.email "termen-bot@users.noreply.github.com"
+          git add docs rapport
+          git commit -m "Publicatie $(date -I)" || echo "Geen wijzigingen"
+          git push
