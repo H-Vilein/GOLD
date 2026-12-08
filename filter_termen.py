@@ -1,39 +1,55 @@
 #!/usr/bin/env python3
 """
-filter_termen.py - bepaalt welke sdo:name-waarden nieuw zijn voor de partner
-en schrijft die naar een CSV. Gebruik:
+filter_termen.py - bepaalt welke records nieuw zijn voor de partner en schrijft
+de sdo:name van die records naar een CSV.
 
-  python3 filter_termen.py personen --bron bron.json --partner partner.csv \
-      --uit docs/personen.csv --uitsluiten uitsluiten_personen.txt \
-      --rapport rapport/personen_beslissingen.csv
+Invoer: een N-Triples-bestand met CONSTRUCT-resultaat (schema:name en
+schema:alternateName per resource). Gebruik:
 
-  python3 filter_termen.py termen  --bron bron.json --partner partner.csv \
-      --uit docs/termen.csv --uitsluiten uitsluiten_termen.txt \
-      --rapport rapport/termen_beslissingen.csv
+  python3 filter_termen.py personen --bron bron_personen.nt \
+      --partner partner.csv --uit docs/personen.csv \
+      --uitsluiten uitsluiten_personen.txt --rapport rapport/personen_beslissingen.csv
 
-Regels (zie NORM en de functies hieronder):
-  - exact:      genormaliseerde naam komt voor in de partnerlijst -> niet publiceren
-  - omgekeerd:  'Voornaam Achternaam' komt overeen met 'Achternaam, Voornaam (jaar)'
-                (jaartallen en lege haakjes weg, tokens gesorteerd; haakjesinhoud blijft)
-                -> niet publiceren
-  - review:     bijna-dubbel (één kant heeft haakjes, de andere niet, rest gelijk)
-                of partner bevat alleen de achternaam -> niet publiceren, wel in rapport
-  - uitgesloten: staat in de uitsluitingslijst
-Het script stopt met fout als de bron leeg is, zodat er nooit een lege CSV
-wordt gepubliceerd door een kapotte bron.
+  python3 filter_termen.py termen --bron bron_termen.nt ...
+
+Een record wordt uitgesloten als één van zijn labels (sdo:name of
+sdo:alternateName) overeenkomt met de partnerlijst. Regels per label:
+  - exact:      genormaliseerde waarde komt voor in de partnerlijst
+  - omgekeerd:  'Voornaam Achternaam' tegen 'Achternaam, Voornaam (jaar)'
+                (jaartallen en lege haakjes weg, tokens gesorteerd)
+  - review:     bijna-dubbel (één kant heeft haakjes, de andere niet)
+                of (personen) partner bevat alleen de achternaam
+Review-records worden niet gepubliceerd maar staan in het rapport.
+Het script stopt met fout bij een lege bron of een ongeldige N-Triples-regel.
 """
 import argparse
 import csv
-import io
-import json
 import re
 import sys
 import unicodedata
 from pathlib import Path
 
 NORM_VERSIE = 1
-KOLOM = "naam"          # kopregel van de CSV; zet op None voor een CSV zonder kop
-ENCODING_UIT = "utf-8-sig"  # met BOM; zet op "utf-8" als de partner dat vereist
+KOLOM = "naam"              # kopregel van de CSV; None voor geen kopregel
+ENCODING_UIT = "utf-8-sig"  # met BOM; "utf-8" als de partner dat vereist
+
+PRED_NAME = {"http://schema.org/name", "https://schema.org/name"}
+PRED_ALT = {"http://schema.org/alternateName", "https://schema.org/alternateName"}
+
+TRIPLE = re.compile(
+    r'^\s*(<[^>]*>|_:\S+)\s+<([^>]+)>\s+'
+    r'("(?:[^"\\]|\\.)*"(?:@[A-Za-z-]+|\^\^<[^>]*>)?|<[^>]*>|_:\S+)\s*\.\s*$'
+)
+LITERAL = re.compile(r'^"((?:[^"\\]|\\.)*)"')
+
+
+def unesc(s: str) -> str:
+    def vervang(m):
+        code = m.group(1)
+        if code[0] in "uU":
+            return chr(int(code[1:], 16))
+        return {"t": "\t", "n": "\n", "r": "\r", '"': '"', "\\": "\\"}.get(code, code)
+    return re.sub(r"\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)", vervang, s)
 
 
 def norm(s: str) -> str:
@@ -47,19 +63,16 @@ def norm(s: str) -> str:
 
 
 def omgekeerd_sleutel(s: str) -> str:
-    """Volgorde-onafhankelijk: jaartallen en lege haakjes weg, tokens gesorteerd."""
     s = re.sub(r"\b\d{4}\b", " ", s)
     s = re.sub(r"\(\s*\)", " ", s)
     return " ".join(sorted(norm(s).split()))
 
 
 def basis(s: str) -> str:
-    """Naam zonder haakjesdeel, voor het zoeken naar bijna-dubbelen."""
     return norm(re.sub(r"\([^)]*\)", " ", s))
 
 
 def lees_partner(pad: Path) -> list[str]:
-    """Leest de partnerlijst: één waarde per regel. Gequote regels worden ontleed."""
     tekst = pad.read_bytes().decode("utf-8-sig")
     waarden = []
     for regel in tekst.splitlines():
@@ -75,15 +88,29 @@ def lees_partner(pad: Path) -> list[str]:
     return waarden
 
 
-def lees_bron(pad: Path) -> list[str]:
-    """Leest een SPARQL JSON-resultaat met één variabele 'name'."""
-    data = json.loads(pad.read_bytes().decode("utf-8-sig"))
-    namen = []
-    for rij in data["results"]["bindings"]:
-        waarde = rij.get("name", {}).get("value", "")
-        if waarde.strip():
-            namen.append(waarde.strip())
-    return namen
+def lees_nt(pad: Path) -> dict[str, dict[str, list[str]]]:
+    """Groepeert name- en alternateName-waarden per subject."""
+    records: dict[str, dict[str, list[str]]] = {}
+    for nr, regel in enumerate(pad.read_text(encoding="utf-8").splitlines(), start=1):
+        if not regel.strip() or regel.lstrip().startswith("#"):
+            continue
+        m = TRIPLE.match(regel)
+        if not m:
+            sys.exit(f"FOUT: ongeldige N-Triples-regel {nr} in {pad.name}: {regel[:120]}")
+        subj, pred, obj = m.group(1), m.group(2), m.group(3)
+        if pred not in PRED_NAME and pred not in PRED_ALT:
+            continue
+        if not obj.startswith('"'):
+            continue
+        lm = LITERAL.match(obj)
+        if not lm:
+            continue
+        waarde = unesc(lm.group(1)).strip()
+        if not waarde:
+            continue
+        sleutel = "name" if pred in PRED_NAME else "alt"
+        records.setdefault(subj, {"name": [], "alt": []})[sleutel].append(waarde)
+    return records
 
 
 def lees_uitsluiten(pad: Path | None) -> set[str]:
@@ -102,9 +129,9 @@ def main() -> int:
     ap.add_argument("--rapport", required=True, type=Path)
     args = ap.parse_args()
 
-    bron = lees_bron(args.bron)
-    if not bron:
-        print("FOUT: bron bevat geen namen; niets gepubliceerd.", file=sys.stderr)
+    records = lees_nt(args.bron)
+    if not records:
+        print("FOUT: bron bevat geen records; niets gepubliceerd.", file=sys.stderr)
         return 1
     partner = lees_partner(args.partner)
     if not partner:
@@ -113,60 +140,82 @@ def main() -> int:
     uitsluiten = lees_uitsluiten(args.uitsluiten)
 
     p_exact = {norm(p) for p in partner}
-    p_rev = {omgekeerd_sleutel(p) for p in partner}
+    p_rev = {omgekeerd_sleutel(p): p for p in partner}
     p_basis: dict[str, list[str]] = {}
     for p in partner:
         p_basis.setdefault(basis(p), []).append(p)
     p_enkel = {norm(p) for p in partner if len(norm(p).split()) == 1}
 
-    nieuw: list[str] = []
-    besluiten: list[tuple[str, str, str]] = []
-    gezien: set[str] = set()
-    for naam in bron:
-        sleutel = norm(naam)
-        if not sleutel:
-            besluiten.append((naam, "leeg", "normaliseert naar niets"))
+    nieuw: list[tuple[str, str]] = []   # (publicatienaam, subject)
+    besluiten: list[tuple[str, str, str, str]] = []  # (subject, naam, besluit, toelichting)
+    gezien_namen: set[str] = set()
+
+    for subj in sorted(records):
+        namen, alts = records[subj]["name"], records[subj]["alt"]
+        labels = namen + alts
+        publicatienaam = namen[0] if len(namen) == 1 else ""
+        if not labels:
+            besluiten.append((subj, "", "leeg", "geen name of alternateName"))
             continue
-        if sleutel in gezien:
-            besluiten.append((naam, "dubbel_in_bron", ""))
-            continue
-        gezien.add(sleutel)
-        if sleutel in uitsluiten:
-            besluiten.append((naam, "uitgesloten", "uitsluitingslijst"))
-        elif sleutel in p_exact:
-            besluiten.append((naam, "partner_exact", ""))
-        elif omgekeerd_sleutel(naam) in p_rev:
-            treffer = next(p for p in partner if omgekeerd_sleutel(p) == omgekeerd_sleutel(naam))
-            besluiten.append((naam, "partner_omgekeerd", treffer))
-        elif args.variant == "termen" and any(
-            ('(' in p) != ('(' in naam) for p in p_basis.get(basis(naam), [])
-        ):
-            treffer = next(p for p in p_basis[basis(naam)] if ('(' in p) != ('(' in naam))
-            besluiten.append((naam, "review_bijna_dubbel", treffer))
-        elif args.variant == "personen" and sleutel.split() and sleutel.split()[-1] in p_enkel:
-            besluiten.append((naam, "review_alleen_achternaam_bij_partner", sleutel.split()[-1]))
-        else:
-            nieuw.append(naam)
-            besluiten.append((naam, "nieuw", ""))
+        besluit, toel = None, ""
+        if any(norm(l) in uitsluiten for l in labels):
+            besluit, toel = "uitgesloten", "uitsluitingslijst"
+        if besluit is None:
+            for l in labels:
+                if norm(l) in p_exact:
+                    besluit, toel = "partner_exact", l
+                    break
+        if besluit is None:
+            for l in labels:
+                k = omgekeerd_sleutel(l)
+                if k in p_rev:
+                    besluit, toel = "partner_omgekeerd", f"{l} ~ {p_rev[k]}"
+                    break
+        if besluit is None and args.variant == "termen":
+            for l in labels:
+                for p in p_basis.get(basis(l), []):
+                    if ("(" in p) != ("(" in l):
+                        besluit, toel = "review_bijna_dubbel", f"{l} ~ {p}"
+                        break
+                if besluit:
+                    break
+        if besluit is None and args.variant == "personen":
+            for l in labels:
+                laatste = norm(l).split()[-1:] if norm(l) else []
+                if laatste and laatste[0] in p_enkel:
+                    besluit, toel = "review_alleen_achternaam_bij_partner", l
+                    break
+        if besluit is None:
+            if len(namen) == 0:
+                besluit, toel = "geen_sdo_name", "alleen alternateName; niet gepubliceerd"
+            elif len(namen) > 1:
+                besluit, toel = "meerdere_sdo_name", "; ".join(namen) + "; niet gepubliceerd"
+            elif norm(publicatienaam) in gezien_namen:
+                besluit, toel = "dubbel_in_bron", publicatienaam
+            else:
+                gezien_namen.add(norm(publicatienaam))
+                besluit, toel = "nieuw", ""
+                nieuw.append((publicatienaam, subj))
+        besluiten.append((subj, publicatienaam, besluit, toel))
 
     args.uit.parent.mkdir(parents=True, exist_ok=True)
     with args.uit.open("w", encoding=ENCODING_UIT, newline="") as f:
         schrijver = csv.writer(f, lineterminator="\r\n")
         if KOLOM:
             schrijver.writerow([KOLOM])
-        for naam in sorted(nieuw, key=lambda x: norm(x)):
+        for naam, _ in sorted(nieuw, key=lambda x: norm(x[0])):
             schrijver.writerow([naam])
 
     args.rapport.parent.mkdir(parents=True, exist_ok=True)
     with args.rapport.open("w", encoding="utf-8", newline="") as f:
         schrijver = csv.writer(f, delimiter=";", lineterminator="\r\n")
-        schrijver.writerow(["naam", "besluit", "toelichting"])
+        schrijver.writerow(["resource", "naam", "besluit", "toelichting"])
         schrijver.writerows(besluiten)
 
     tellingen: dict[str, int] = {}
-    for _, besluit, _ in besluiten:
+    for _, _, besluit, _ in besluiten:
         tellingen[besluit] = tellingen.get(besluit, 0) + 1
-    print(f"{args.variant}: bron={len(bron)} nieuw={len(nieuw)} NORM_VERSIE={NORM_VERSIE}")
+    print(f"{args.variant}: records={len(records)} nieuw={len(nieuw)} NORM_VERSIE={NORM_VERSIE}")
     for besluit, aantal in sorted(tellingen.items()):
         print(f"  {besluit}: {aantal}")
     return 0

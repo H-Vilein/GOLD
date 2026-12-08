@@ -20,24 +20,25 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Bronnen ophalen uit SPARQL
+      - name: Bronnen ophalen (CONSTRUCT, N-Triples)
         env:
           SPARQL_PERSONEN: ${{ vars.SPARQL_PERSONEN }}
           SPARQL_TERMEN: ${{ vars.SPARQL_TERMEN }}
         run: |
-          curl -fsSL -H "Accept: application/sparql-results+json" "$SPARQL_PERSONEN" -o bron_personen.json
-          curl -fsSL -H "Accept: application/sparql-results+json" "$SPARQL_TERMEN" -o bron_termen.json
+          curl -fsSL -H "Accept: application/n-triples" "$SPARQL_PERSONEN" -o bron_personen.nt
+          curl -fsSL -H "Accept: application/n-triples" "$SPARQL_TERMEN" -o bron_termen.nt
+          test -s bron_personen.nt && test -s bron_termen.nt
 
       - name: Nieuwe termen bepalen
         run: |
           python3 filter_termen.py personen \
-            --bron bron_personen.json \
+            --bron bron_personen.nt \
             --partner partnerlijsten/PersonenAanwezig.csv \
             --uit docs/personen.csv \
             --uitsluiten uitsluiten_personen.txt \
             --rapport rapport/personen_beslissingen.csv
           python3 filter_termen.py termen \
-            --bron bron_termen.json \
+            --bron bron_termen.nt \
             --partner partnerlijsten/TrefwoordenAanwezig.csv \
             --uit docs/termen.csv \
             --uitsluiten uitsluiten_termen.txt \
